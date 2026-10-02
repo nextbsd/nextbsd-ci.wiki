@@ -11,26 +11,38 @@ The three reliability symptoms share **one root cause**: the same boot-test harn
 
 | Symptom | What was found (verified) | Root cause |
 |---|---|---|
-| “Fix tests in 1 repo, break another” | Five harness copies: `nextbsd/tests/` (boot + img + iso), `nextbsd-userland/tests/boot-test.sh` (a 73 KB private fork), `nextbsd-kernel-extensions/tests/kext-boot-test.sh`, and nextbsd-kernel **curls a copy of nextbsd's harness from raw.githubusercontent on every PR** (with an explicit `TODO(#376): pull this from the shared tests repo once it exists`). | No single owner of the harness. A marker rename in one repo breaks the copy in another, or the curl'd snapshot breaks in the one that doesn't own it. |
-| “amd64 and arm64 don't run the same tests” | nextbsd-kernel's boot smoke-test was amd64-only by comment (“amd64 only (no arm64 boot job)” — a second arm64 lane was added later); nextbsd-userland runs `boot_gate: full` on both arches; the kernel-extensions kext-boot-test is x86-only; drm-kmod is x86-only. | Arch asymmetry is accidental (who wrote which lane when), not declared. There is no manifest of “this marker is expected on both arches / amd64-only / arm64-skipped-with-reason”. |
-| “Tests hang 30 min and still pass; green runs on failed tests” | Three concrete mechanisms, all verified: (1) the on-image suite `run.sh` **unconditionally `exit 0`s** at its last line (line 3088) after 259 marker prints — failure is only knowable by re-parsing the serial log; (2) the harness's “marker not seen” arms are a mix of hard `exit 1` and **`WARN … informational`** (18+ WARN arms) — a genuinely failing marker can read as a pass (“image predates X”); (3) under `boot_soft`, only `rc==2` (never-reached-login) is re-gated; any other marker failure stays green — and `#117 hung 8 minutes and gh pr checks said pass`, by the workflow's own comment. Open bugs: nextbsd#428 (img/iso-test “declare PASS at the login prompt, so a system that resets seconds later ships green”), #503 (poweroff returns without doing anything, after the 150 s watchdog), #405 (interleaved printfs split a marker → 24 min of cascading expect timeouts). | Expect over a serial console is inherently racy (kernel printfs interleave with test markers), and there is no sentinel/aggregate the harness can gate on with an exit code. |
-| “Tests should boot a real NextBSD image, not run in FreeBSD” | Two repos violate this: **nextbsd-pkg** installs “NextBSD-everything” inside a `vmactions/freebsd-vm` **stock FreeBSD 15.1 VM** (and the verify job uses 14.2 against FreeBSD:15 ABI packages); **drm-kmod** runs `kldload amdgpu i915kms radeonkms` inside a **stock FreeBSD VM**. The kernel & userland repos already do it right (self-assembled real image + QEMU/KVM). | FreeBSD-VM lanes are the old default; they test the FreeBSD base, not NextBSD. |
+| “Fix tests in 1 repo, break another” | Five harness copies, incl. a 73 KB userland fork, and nextbsd-kernel **curling nextbsd's harness on every PR** (`TODO(#376)`). | No single owner; a marker change breaks the copies elsewhere. |
+| “amd64/arm64 don't run the same tests” | kernel smoke was amd64-only by comment; userland runs full on both; kext + drm lanes x86-only. | Asymmetry is accidental — no declared marker×arch manifest. |
+| “Hangs pass; green runs on failed tests” | `run.sh` **always `exit 0`s** (line 3088); 18+ `WARN`-instead-of-fail arms; `boot_soft` re-gates only `rc==2` (#117: hung 8 min, `gh pr checks` said pass); open bugs #428, #503, #405. | Pass/fail is log-scan, not exit code; expect over serial is racy. |
+| “Should boot a real NextBSD image” | **nextbsd-pkg** installs into a stock FreeBSD VM; **drm-kmod** `kldload`s in a stock FreeBSD VM. Kernel & userland already do it right. | FreeBSD-VM lanes are the old default. |
 
 > [✓] **Good news — the image side is already doing the right thing:** `nextbsd-overlays/nextbsd.conf` ships `boot_mutemsgs="YES"` (quiet console, macOS-like, per #363) and **no** verbose/debug kenvs; the live ISO fragment is mfsroot-only; nothing in any image bakes `-v`, `debug_enable`, or `launchd_trace`. The rule “verbose at the loader, never in images” is **already the image policy** — it is only the **harnesses** that are inconsistent about how they opt in.
 
 ## 2 · Current state — what actually runs where
 
-| Repo | Build test | Boot test (real NextBSD image in QEMU) | FreeBSD-VM / other tests | Verbose/debug policy | Test-fix churn |
-|---|---|---|---|---|---|
-| **nextbsd-kernel** | heavy in-container gates (catalogue, ABI verify, rpi5 boothdr magic, per-.ko presence) | smoke-test amd64 (PR only) + arm64 lane; boots self-assembled image; harness **curl'd from nextbsd main**; gates on login-prompt grep, continue-on-error on the test itself | — | bare `boot` + `set boot_serial/boot_multicons`; **no verbose** on one arm64 lane (fixed in #253 via nextbsd's shared include — i.e. sync-by-copy again) | 106 iss / 143 PR · 65 test-related |
-| **nextbsd-userland** | per-arch lanes + host-tests (autologin, ds_test) | both arches, `boot_gate: full`, gating; but 73 KB **private fork** of the harness; on-image 146 KB `run.sh` (259 markers) `exit 0` unconditionally; `set +e` in the workflow | — | loader: console/comconsole/boot_serial/multicom + `boot_mutemsgs=NO`; **no explicit `boot -v`** (relies on RB_VERBOSE semantics — inconsistent with nextbsd's img/iso tests which send `boot -v`) | 151 iss / 159 PR · 94 test-related (highest churn in the org) |
-| **nextbsd** | full ISO+img build per arch (freebsd-src + components) | img-test + iso-test, both arches, `boot -v`; img-test **gates release** (so a flake blocks publish); iso-test non-gating; both skipped on push-to-main | — | img/iso: `boot -v` (good); big boot-test.sh: `set boot_mutemsgs=NO` + optional `BOOT_TRACE`, bare `boot` | 262 iss / 228 PR · 115 test-related (most in the org) |
-| **nextbsd-kernel-extensions** | (2345-line workflow; required-.ko gates; deliberate `continue-on-error` for incomplete ports) | **none wired in**: `tests/kext-boot-test.sh` exists in-repo but PR #86/#87 created then **removed** the test workflow — the kext-boot-test is currently dead code | — | kext-boot-test: serial vars but **no verbose, no mutemsgs override**; amd64-only | 15 iss / 71 PR · 26 test-related |
-| **nextbsd-contrib** | build-only against compat base | “no boot lane; on-image checks for these programs run from …” — i.e. nextbsd/userland boot lanes ✓ matches intent | — | n/a | 1 iss / 5 PR · 0 test-related |
-| **nextbsd-freebsd-compat** | build + collision asserts + /etc//var strip asserts (build-time gates, all correct) | — | — | n/a | 2 iss / 54 PR · 8 (mostly srclist churn) |
-| **nextbsd-pkg** | packaging + flat repo | **no NextBSD boot test** — install-test runs in a stock FreeBSD VM | `install-test.sh` in `freebsd-vm 15.1` (pkg install of NextBSD-everything into scratch root); verify in `freebsd-vm 14.2` against FreeBSD:15 ABI pkgs — **tests FreeBSD, not NextBSD**. Also publishes to `nextbsd-redux/nextbsd-pkg` (org 404s — see §6) | n/a | 3 iss / 13 PR |
-| **drm-kmod** (fork) | yes | **none** | `kldload amdgpu i915kms radeonkms` in a **stock FreeBSD VM**, x86-only, gated off by default (`matrix.test_kldload` unset → step skipped) | n/a | upstream fork; own CI only |
-| **kernel-toolchain / overlays / ports / freebsd-src / github.io** | / — / — / sync / — | No boot tests; overlays is config-only (its loader fragment `nextbsd.conf` correctly keeps `boot_mutemsgs="YES"` — quiet images ✓); ports is vendored Mesa/libdrm patches with no CI of its own | low churn | |
+**What each repo runs:**
+
+| Repo | Build test | Boot test (real image, QEMU) | FreeBSD-VM lane |
+|---|---|---|---|
+| **nextbsd-kernel** | in-container gates (ABI, catalogue, boothdr, per-.ko) | amd64 + arm64 smoke; self-assembled image; harness **curl'd from nextbsd**; gates on login grep | — |
+| **nextbsd-userland** | per-arch + host-tests | both arches, `boot_gate: full`; 73 KB harness fork; `run.sh` `exit 0` unconditionally | — |
+| **nextbsd** | full ISO+img build | img + iso tests, both arches; img-test **gates release**; both skip on push-to-main | — |
+| **nextbsd-kernel-extensions** | required-.ko gates (2345-line workflow) | **none** — kext-boot-test is dead code (#86/#87) | — |
+| **nextbsd-contrib** | build-only | — (covered by the userland boot lane) | — |
+| **nextbsd-freebsd-compat** | build + collision/strip asserts | — | — |
+| **nextbsd-pkg** | packaging + flat repo | **none** | install-test in stock FreeBSD 15.1 VM — **tests FreeBSD, not NextBSD**; publishes to `nextbsd-redux/…` (org 404s, §6) |
+| **drm-kmod** (fork) | yes | **none** | `kldload` in stock FreeBSD VM, x86-only, gated off by default |
+| **toolchain / overlays / ports / freebsd-src** | … | none | overlays is config-only (its `nextbsd.conf` correctly keeps `boot_mutemsgs="YES"`); ports has no CI |
+
+**Verbose/debug policy + churn per repo:**
+
+| Repo | Verbose/debug policy | Test-fix churn |
+|---|---|---|
+| nextbsd-kernel | bare `boot` on one arm64 lane, **no verbose** (fixed #253 by copy) | 106 iss / 143 PR · 65 test-related |
+| nextbsd-userland | `boot_mutemsgs=NO`, **no `boot -v`**; `BOOT_TRACE` opt-in | 151 / 159 · 94 (highest) |
+| nextbsd | img/iso use `boot -v` ✓; big boot-test bare `boot` + `mutemsgs=NO` | 262 / 228 · 115 (most) |
+| nextbsd-kernel-extensions | serial vars only — no verbose, no mutemsgs override | 15 / 71 · 26 |
+| contrib / compat / pkg / others | n/a | low |
 
 ## 3 · The reliability failures, precisely
 
@@ -81,16 +93,16 @@ What still slips through: a hang in the **middle** of the suite (expect `timeout
 
 ### 3.4 Verbose/debug inconsistency matrix (the specific complaint)
 
-| Harness copy | Repo | `boot -v`? | loader-set console vars | `boot_mutemsgs` override | debug/trace kenvs |
-|---|---|---|---|---|---|
-| `tests/boot-test.sh` (54 KB) | nextbsd | **no** (bare `boot`) | console, boot_serial, multicons | ✅ NO | optional `BOOT_TRACE` (mach.debug_enable) |
-| `tests/img-boot-test.sh` | nextbsd | yes | all four + comconsole_speed | (relies on -v) | n/a |
-| `tests/iso-boot-test.sh` | nextbsd | yes | all four + comconsole_speed | (relies on -v) | n/a |
-| `tests/boot-test.sh` (73 KB fork) | nextbsd-userland | **no** | all four + comconsole_speed | ✅ NO | optional `BOOT_TRACE` (mach.debug_enable + launchd_trace) |
-| `tests/kext-boot-test.sh` | nextbsd-kernel-extensions | **no** | console, boot_serial, multicons | **none** | none |
-| smoke-test (curl'd) | nextbsd-kernel | inherited from whatever nextbsd main has | inherited — i.e. **unknown until fetch** | | |
+| Harness copy (repo) | `boot -v`? | Console vars | `mutemsgs` |
+|---|---|---|---|
+| `boot-test.sh` 54 KB (nextbsd) | **no** — bare `boot` | 3 of 4 | NO |
+| `img-boot-test.sh` (nextbsd) | yes | 4 of 4 + speed | via `-v` |
+| `iso-boot-test.sh` (nextbsd) | yes | 4 of 4 + speed | via `-v` |
+| `boot-test.sh` 73 KB fork (userland) | **no** | 4 of 4 + speed | NO |
+| `kext-boot-test.sh` (kext-extensions) | **no** | 3 of 4 | **none** |
+| smoke-test (kernel, curl'd) | **unknown until fetch** | inherited | inherited |
 
-Five answers to the same five questions. This is the entire “verbose inconsistency between amd64 and arm64”: the arch lanes inherit whatever the copy they were written from decided.
+Five harnesses, five answers to the same four questions. This is the entire “verbose inconsistency between amd64 and arm64”: each arch lane inherits whatever the copy it was written from decided. (Console vars = the four loader-set variables `console` / `boot_serial` / `comconsole_speed` / `boot_multicons`; debug kenvs: only the two big boot-test.sh copies carry the optional `BOOT_TRACE` opt-in.)
 
 ## 4 · Deciding the shape: centralized vs per-repo
 
@@ -113,17 +125,17 @@ Five answers to the same five questions. This is the entire “verbose inconsist
 
 ## 5 · Proposed steady-state test matrix (after the refactor)
 
-| Repo | Build test | Boot test (real NextBSD image, QEMU/KVM) | Notes |
+| Repo | Build test | Boot test (real image, QEMU) | Notes |
 |---|---|---|---|
-| **nextbsd-kernel** | keep all in-container gates | **full suite, both arches, PR** — self-assembled image (this kernel + continuous userland) | Same gates on both arches per manifest; kernel-essential markers (boot, MACH, IOKit, KEXTD) must-pass everywhere; userland markers must-pass per arch-expectation. Non-gating on main/publish (kernel PRs gate; publish cascade unchanged). |
-| **nextbsd-userland** | keep per-arch lanes + host-tests | **full suite, both arches, PR** — its own image (as today, boot_soft retired once the sentinel lands) | The 73 KB harness fork is deleted; entry point pins `nextbsd/nextbsd-ci`. On-image `run.sh` keeps living here (it's shipped *in the image* — correct) but gains the sentinel + exit-code contract. |
-| **nextbsd** | keep full ISO+img build per arch | **live-ISO boot test only, both arches, PR** (mfsroot pivot + union + login). Disk `img-test` is **retired from main** and demoted to a PR check | The userland's img is a superset lane of the same rootfs, and the kernel lane boots the same kernel in a real image — re-running the identical disk boot in a third repo is the flake factory (#428: PASS-at-login-then-reset; #360's original arm64 disabling was this exact lane). Keep it **non-gating**; the live ISO is the only thing only this repo produces. |
-| **nextbsd-kernel-extensions** | keep (2345-line workflow) | **restore kext-boot-test as a real PR job** — real NextBSD image, **both arches**, kext load/stat/unload per the per-arch kext manifest | Today the test exists in-repo and its workflow was deleted (#85→#87): kext bundles are currently **never** boot-verified. amd64: bochs/vbox/intel gfx; arm64: virtio-gpu trio; each with arch-expected outcomes. |
-| **nextbsd-contrib** | keep (already target state) | — (sudo/zsh/pico are exercised by userland's boot lane on the layered image — #263) | No change. |
-| **nextbsd-freebsd-compat** | keep build + collision/strip asserts | — (its presence is proven by the kernel/userland boot lanes that extract it) | srclist churn stops being “test” churn once markers come from the shared manifest. |
-| **nextbsd-pkg** | keep packaging gates | **replace the FreeBSD-VM install-test with a NextBSD boot test**: boot the continuous image (qemu), `pkg create -r`/repo configure against the built flat repo, `pkg update && pkg install NextBSD-everything`, then a smoke exec of the installed programs from a login shell | The one repo where the “boot a real nextbsd vm image, not inside freebsd” demand changes behavior. Keeps the pre-publish “can't ship a repo that can't install itself” guarantee (nextbsd#370) while testing the real ABI. Also fixes the dead `nextbsd-redux` publish target (§6). |
-| **drm-kmod** (fork) | keep build test | fold `kldload` verification into the kernel-extensions kext-boot lane (the kexts ship there; loading them in stock-VM FreeBSD is a different kernel than the one they bundle into) | Fork's own CI stays for upstream purposes only. |
-| **nextbsd-ports** | none (vendored patches) | Mesa/libdrm are proven by the rpi5/desktop boot lane in nextbsd when that lands | No change for now. |
+| **nextbsd-kernel** | keep in-container gates | **full suite, both arches, PR** (self-assembled image) | kernel-essential markers must-pass on both arches; non-gating on main/publish |
+| **nextbsd-userland** | keep lanes + host-tests | **full suite, both arches, PR** (own image; boot_soft retired when sentinel lands) | 73 KB fork deleted; entry point pins `nextbsd/nextbsd-ci`; `run.sh` (shipped in image) gains sentinel + exit code |
+| **nextbsd** | keep ISO+img build | **live-ISO test only, both arches, PR** — disk `img-test` retired from main, demoted to PR check | 3rd full-disk boot of the same rootfs/kernel is the flake factory (#428, #360); ISO stays non-gating |
+| **nextbsd-kernel-extensions** | keep | **restore kext-boot-test, both arches**, per per-arch kext manifest | bundles are **never** boot-verified today; amd64 bochs/vbox/intel, arm64 virtio-gpu |
+| **nextbsd-contrib** | keep | — (covered by userland lane) | no change |
+| **nextbsd-freebsd-compat** | keep asserts | — (proven by lanes that extract it) | srclist churn stops being “test” churn |
+| **nextbsd-pkg** | keep | **NextBSD boot test replaces the FreeBSD-VM install-test** (boot image → `pkg update`/install everything → smoke-exec) | the one repo where “not inside freebsd” changes behavior; keeps the #370 pre-publish guarantee; also fixes the §6 dead org target |
+| **drm-kmod** (fork) | keep | fold `kldload` into the kext-boot lane | fork CI stays for upstream purposes only |
+| **nextbsd-ports** | none | proven by the rpi5/desktop lane when it lands | no change for now |
 
 ## 6 · Independent defect: stale `nextbsd-redux` org references
 
